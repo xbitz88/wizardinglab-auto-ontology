@@ -11,7 +11,7 @@ import { SidePanelLayout } from '@/common/SidePanelLayout';
 import type { NodePatch } from '@/api/types';
 import type { BreadcrumbItem } from '@/common/Breadcrumbs';
 import { EmptyState } from '@/common/EmptyState';
-import { IconName } from '@/common/icons';
+import { Icon, IconName } from '@/common/icons';
 import { useBreadcrumbTrail } from '@/contexts/BreadcrumbContext';
 import { SkeletonBlock, SkeletonCard, SkeletonRows } from '@/common/Skeleton';
 import { DataModels } from '@/enums/datasources';
@@ -41,6 +41,7 @@ import {
 	patchNodeInTree,
 } from '@/lib/data/datasource-tree-merge';
 import { datasources } from '@/api/datasources';
+import { useCelebrateOnSave } from '@/hooks/useCelebrateOnSave';
 
 export type DataWorkspaceViewProps = Record<string, never>;
 
@@ -116,6 +117,17 @@ export function DataWorkspaceView() {
 	const searchParams = useSearchParams();
 	const rawFocus = searchParams.get('focus');
 	const treeFocusId = rawFocus != null && rawFocus.trim() !== '' ? rawFocus.trim() : null;
+
+	// Certifying saves immediately, but the confetti waits for Save. Moving to
+	// another node ends the edit session, so it drops any pending celebration.
+	const {
+		begin: beginCelebration,
+		reset: resetCelebration,
+		celebrate: celebrateSave,
+	} = useCelebrateOnSave();
+	useEffect(() => {
+		resetCelebration();
+	}, [treeFocusId, resetCelebration]);
 
 	const [databases, setDatabases] = useState<Database[]>([]);
 	const [loadError, setLoadError] = useState<string | null>(null);
@@ -414,6 +426,7 @@ export function DataWorkspaceView() {
 	const handleCertificationChange = useCallback(
 		async (_id: string, certified: boolean) => {
 			if (focusedEntityId == null) return;
+			const record = beginCelebration();
 			const res = await datasources.updateNode(focusedEntityId, {
 				description_certified: certified,
 			});
@@ -422,24 +435,28 @@ export function DataWorkspaceView() {
 				return;
 			}
 			setCertError(null);
+			record(focusedEntityId, certified);
 			applyNodePatch(focusedEntityId, { description_certified: certified });
 		},
-		[applyNodePatch, focusedEntityId],
+		[applyNodePatch, beginCelebration, focusedEntityId],
 	);
 
 	const handleChildCertificationChange = useCallback(
-		async (_sectionId: string, rowId: string, certified: boolean) => {
+		async (_sectionId: string, rowId: string, certified: boolean): Promise<boolean> => {
+			const record = beginCelebration();
 			const res = await datasources.updateNode(rowId, {
 				description_certified: certified,
 			});
 			if (res.error) {
 				setCertError(res.message ?? 'Failed to update certification');
-				return;
+				return false;
 			}
 			setCertError(null);
+			record(rowId, certified);
 			applyNodePatch(rowId, { description_certified: certified });
+			return true;
 		},
-		[applyNodePatch],
+		[applyNodePatch, beginCelebration],
 	);
 
 	const catalogActor = session?.user
@@ -491,12 +508,12 @@ export function DataWorkspaceView() {
 	if (loadError) {
 		return (
 			<div className="mx-auto flex w-full max-w-lg flex-1 flex-col items-center justify-center px-4 py-16 text-center">
-				<div className="rounded-2xl border border-error-bg bg-surface-default/90 px-8 py-10 shadow-xl shadow-error-bg dark:border-error-bg dark:bg-zinc-950/80 dark:shadow-none">
+				<div className="rounded-2xl border border-error-bg bg-surface-default/90 px-8 py-10 shadow-xl shadow-error-bg dark:border-error-bg dark:shadow-none">
 					<div
-						className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-red-100 text-xl dark:bg-error-bg"
+						className="mx-auto mb-4 flex h-14 w-14 items-center justify-center"
 						aria-hidden
 					>
-						⚠
+						<Icon name={IconName.StatusError} className="h-10 w-10" />
 					</div>
 					<h2 className="text-xl font-semibold text-error-text">
 						Couldn&apos;t load databases
@@ -512,7 +529,7 @@ export function DataWorkspaceView() {
 	if (loading && databases.length === 0) {
 		return (
 			<div className="flex h-full flex-1" role="status" aria-label="Loading databases">
-				<aside className="w-[248px] shrink-0 border-r border-[#e9eaea] bg-white px-5 pt-12 dark:border-[#3a3a43] dark:bg-[#202026]">
+				<aside className="w-[248px] shrink-0 border-r border-divider bg-surface-default px-5 pt-12">
 					<SkeletonBlock className="mb-5 h-6 w-24" />
 					<SkeletonRows rows={8} />
 				</aside>
@@ -551,9 +568,21 @@ export function DataWorkspaceView() {
 				/>
 			}
 		>
-			<main className="flex min-w-0 flex-1 flex-col overflow-y-auto">
+			<main className="flex min-w-0 flex-1 flex-col overflow-y-auto bg-surface-system">
 				{treeFocusId == null ? (
-					<DataConnectorCards databases={treeDatabases} owners={owners} />
+					<DataConnectorCards
+						databases={treeDatabases}
+						owners={owners}
+						onSaveDatabase={handleSaveSchema}
+						canEditDatabase={(database) =>
+							canEditEntity({
+								user: catalogActor,
+								permission: { catalog: ['edit'] },
+								ownerId: database.owner_id,
+								owners,
+							})
+						}
+					/>
 				) : focusedDatabase != null ? (
 					<DatabaseSchemas
 						key={focusedDatabase.id}
@@ -579,6 +608,12 @@ export function DataWorkspaceView() {
 						treeDataEpoch={treeDataEpoch}
 						getSinglePage={getSinglePage}
 						onPatchEdits={handleSave}
+						onSave={() => {
+							celebrateSave();
+						}}
+						onCancel={() => {
+							resetCelebration();
+						}}
 						onDataTableRowClick={handleDataTableRowClick}
 						onCertificationChange={handleCertificationChange}
 						onDataTableCertificationChange={handleChildCertificationChange}
